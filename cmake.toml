@@ -109,6 +109,16 @@ set(TRACY_STATIC ON CACHE BOOL "" FORCE)
 set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
 """
 
+[fetch-content.ncnn]
+git = "https://github.com/tencent/ncnn"
+tag = "20241226"
+cmake-before="""
+set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+"""
+
 [fetch-content.directxtk]
 git = "https://github.com/microsoft/DirectXTK"
 tag = "f5026eb34e7053b1aff325d38db107703f394974"
@@ -554,7 +564,8 @@ link-libraries = [
     "sdkgenny",
     "asmjit",
     "luavrlib",
-	"pdafwmod"
+	"pdafwmod",
+    "ncnn"
 ]
 
 [template.ue4template.properties]

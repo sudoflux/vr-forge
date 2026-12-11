@@ -6726,6 +6726,25 @@ bool D3D12Component::setup() {
             edge_pd);
     }
 
+    // Initialize RIFE frame generation for optical flow interpolation
+    // This enables smooth frame interpolation between rendered frames
+    if (!m_rife_initialized && vr != nullptr) {
+        const auto hmd_width = vr->get_hmd_width();
+        const auto hmd_height = vr->get_hmd_height();
+        
+        if (hmd_width > 0 && hmd_height > 0) {
+            m_rife_generator = std::make_unique<RIFEFrameGenerator>();
+            
+            if (m_rife_generator->initialize(device, command_queue, hmd_width, hmd_height)) {
+                m_rife_initialized = true;
+                SPDLOG_INFO("[RIFE] Initialized frame generation at {}x{}", hmd_width, hmd_height);
+            } else {
+                SPDLOG_WARN("[RIFE] Failed to initialize frame generation, continuing without it");
+                m_rife_generator.reset();
+            }
+        }
+    }
+
     spdlog::info("[VR] d3d12 textures have been setup");
     m_force_reset = false;
 

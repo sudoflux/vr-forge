@@ -29,6 +29,7 @@
 
 #include "PDAFWPlugin.h"
 #include "NativeOpenXRArrayPolicy.hpp"
+#include "RIFEInference.hpp"
 
 class VR;
 namespace uevr::dispatch_movie { struct Frame; }
@@ -519,5 +520,9 @@ private:
     bool m_submitted_left_eye{false};
     uint64_t m_swapchain_recreate_count{};
     uint32_t m_last_swapchain_recreate_reasons{};
+    
+    // RIFE frame generation for optical flow interpolation
+    std::unique_ptr<RIFEFrameGenerator> m_rife_generator{};
+    bool m_rife_initialized{false};
 };
 } // namespace vrmod
