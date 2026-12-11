@@ -15148,7 +15148,9 @@ void* FFakeStereoRenderingHook::engine_tick_hook(sdk::UGameEngine* engine, float
         g_hook->m_in_engine_tick = false;
         FrameMarkEnd("UGameEngine::Tick");
     }};
-    
+
+    if (g_framework) g_framework->note_engine_tick(); // any-game stall watchdog heartbeat
+
     static bool once = true;
 
     if (once) {

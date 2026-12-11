@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <ShlObj.h>
+#include <dbghelp.h>
 
 #include <spdlog/sinks/basic_file_sink.h>
 
@@ -45,6 +46,52 @@ using namespace std::literals;
 std::unique_ptr<Framework> g_framework{};
 
 namespace {
+
+// Write a full process memory dump (all threads) for post-mortem hang analysis. Used by the
+// any-game stall watchdog. Minidump + heap (crash-handler style) cannot show a hang, so this
+// captures a FULL dump on a stall; only ever fires after a long, clearly-dead stall.
+void write_hang_dump(const char* reason) {
+    using namespace std::literals;
+    try {
+        const auto exe_path = Module::get_main_module_path();
+        const auto dump_dir = exe_path.empty()
+            ? std::filesystem::temp_directory_path()
+            : exe_path.parent_path() / "crash_dumps"d;
+        std::filesystem::create_directories(dump_dir);
+
+        std::wostringstream fname;
+        fname << dump_dir.wstring() << L"\\hang-" << std::chrono::system_clock::now().time_since_epoch().count() << L".dmp";
+
+        HANDLE h_process = GetCurrentProcess();
+        HANDLE h_token = nullptr;
+        if (!OpenProcessToken(h_process, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &h_token)) {
+            h_token = nullptr;
+        }
+        if (h_token) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid)) {
+                AdjustTokenPrivileges(h_token, FALSE, &tp, 0, nullptr, nullptr);
+            }
+            CloseHandle(h_token);
+        }
+
+        MINIDUMP_TYPE type = (MINIDUMP_TYPE)(
+            MiniDumpWithFullMemory | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+            MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
+            MiniDumpWithFullMemoryInfo | MiniDumpWithProcessThreadData);
+        const bool ok = MiniDumpWriteDump(
+            h_process, GetCurrentProcessId(), CreateFileW(fname.str().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr),
+            type, nullptr, nullptr);
+        spdlog::error("[HangWatchdog] {} -- wrote {}: {}", reason, fname.str(), ok ? "OK" : "FAILED (err=" + std::to_string(GetLastError()) + ")");
+        if (ok) {
+            MessageBoxW(nullptr, (std::string("VR mod detected a game hang ("d + reason + ") and saved a dump for debugging:\n" + fname.u8string()).c_str(), L"Hang detected", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        }
+    } catch (...) {
+        spdlog::error("[HangWatchdog] {} -- dump failed with exception", reason);
+    }
+}
 
 bool is_imgui_mouse_message(UINT message) {
     switch (message) {
@@ -373,6 +420,45 @@ void Framework::hook_monitor() {
     }
 }
 
+// Any-game stall watchdog (D3D monitor thread). A hang a crash handler cannot capture: when Presents
+// or engine ticks stop for 20 s once the renderer is live, write a full memory dump. Grace-aware:
+// a game that never started presenting (0 heartbeat) is ignored, and a windowed game paused on the
+// desktop is left alone. One-shot: dumps once and never spams.
+void Framework::check_hang_watchdog() {
+    static bool dumped{false};
+    if (dumped) return;
+    if (uevr::is_dumper_mode()) return;
+    const auto now = Framework::steady_ms();
+    const auto present_ms = m_present_heartbeat_ms.load(std::memory_order_relaxed);
+    const auto engine_ms = m_engine_tick_heartbeat_ms.load(std::memory_order_relaxed);
+
+    bool stalled{false};
+    const char* reason{nullptr};
+    if (present_ms != 0 && now - present_ms > 20000) {
+        stalled = true;
+        reason = "no Present for 20s";
+    } else if (m_has_engine_thread && engine_ms != 0 && now - engine_ms > 20000) {
+        stalled = true;
+        reason = "no engine tick for 20s";
+    }
+    if (!stalled) return;
+
+    // Windowed + desktop-paused grace: a game paused on the desktop stops presenting/ticking but
+    // is not hung, so ignore until it is foreground. (VR keeps a window active, so it still dumps.)
+    HWND wnd{nullptr};
+    { std::scoped_lock _{m_hook_monitor_mutex}; wnd = m_wnd; }
+    if (wnd && IsWindow(wnd) && !IsIconic(wnd) && GetForegroundWindow() != wnd) {
+        m_present_heartbeat_ms.store(Framework::steady_ms(), std::memory_order_relaxed);
+        m_engine_tick_heartbeat_ms.store(Framework::steady_ms(), std::memory_order_relaxed);
+        return;
+    }
+
+    dumped = true;
+    spdlog::error("[HangWatchdog] STALL DETECTED: {} (present_heartbeat={}ms ago, engine_tick_heartbeat={}ms ago). Writing full memory dump.",
+        reason, now - present_ms, now - engine_ms);
+    write_hang_dump(reason);
+}
+
 void Framework::command_thread() {
     m_uevr_shared_memory->data().command_thread_id = GetCurrentThreadId();
 
@@ -584,6 +670,7 @@ Framework::Framework(HMODULE framework_module)
 
         while (!s.stop_requested() && !m_terminating) {
             this->hook_monitor();
+            this->check_hang_watchdog();
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     });
@@ -840,6 +927,8 @@ void Framework::on_post_present_d3d11() {
         return;
     }
 
+    m_present_heartbeat_ms.store(steady_ms(), std::memory_order_relaxed); // any-game stall watchdog heartbeat
+
     for (auto& mod : m_mods->get_mods()) {
         mod->on_post_present();
     }
@@ -1017,6 +1106,8 @@ void Framework::on_post_present_d3d12() {
 
         return;
     }
+
+    m_present_heartbeat_ms.store(steady_ms(), std::memory_order_relaxed); // any-game stall watchdog heartbeat
     
     for (auto& mod : m_mods->get_mods()) {
         mod->on_post_present();
