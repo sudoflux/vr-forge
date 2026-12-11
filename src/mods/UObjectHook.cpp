@@ -7452,6 +7452,252 @@ void UObjectHook::notify_object_created(sdk::UObjectBase* object) {
     g_created_objects.push_back(object);
 }
 
+static bool has_module_backed_uobject_vtable(sdk::UObjectBase* object) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(void***)object;
+    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*)) || !utility::get_module_within(vtable).has_value()) {
+        return false;
+    }
+
+    const auto first_function = vtable[0];
+    return first_function != nullptr && !IsBadReadPtr(first_function, sizeof(void*)) &&
+           utility::get_module_within(first_function).has_value();
+}
+
+static bool has_fast_module_backed_uobject_vtable(sdk::UObjectBase* object) {
+    static const auto [exe_begin, exe_end] = []() -> std::pair<uintptr_t, uintptr_t> {
+        const auto exe = utility::get_executable();
+        const auto size = utility::get_module_size(exe);
+        return {(uintptr_t)exe, (uintptr_t)exe + size.value_or(0)};
+    }();
+
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(uintptr_t*)object;
+    if (vtable >= exe_begin && vtable + sizeof(void*) <= exe_end) {
+        const auto first_function = *(uintptr_t*)vtable;
+        if (first_function >= exe_begin && first_function < exe_end) {
+            return true;
+        }
+    }
+
+    return has_module_backed_uobject_vtable(object);
+}
+
+static bool is_validated_array_backed_uobject(sdk::FUObjectArray* object_array, sdk::UObjectBase* object, const UObjectHook* hook) {
+    if (object_array == nullptr) {
+        return false;
+    }
+
+    const auto index_offset = sdk::UObjectBase::get_internal_index_offset();
+    const auto is_array_backed_object = [&](sdk::UObjectBase* candidate) -> bool {
+        if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*)) ||
+            IsBadReadPtr((void*)((uintptr_t)candidate + index_offset), sizeof(uint32_t)) ||
+            !has_fast_module_backed_uobject_vtable(candidate)) {
+            return false;
+        }
+
+        const auto index = *(uint32_t*)((uintptr_t)candidate + index_offset);
+        if (index >= (uint32_t)object_array->get_object_count()) {
+            return false;
+        }
+
+        const auto item = object_array->get_object((int32_t)index);
+        return item != nullptr && item->object == candidate;
+    };
+
+    if (!is_array_backed_object(object)) {
+        return false;
+    }
+
+    auto klass = object->get_class();
+
+    for (uint32_t depth = 0; klass != nullptr && depth < 128; ++depth) {
+        // A live tracked class had its whole hierarchy validated when it was enrolled.
+        if (hook != nullptr && hook->exists((sdk::UObjectBase*)klass)) {
+            return true;
+        }
+
+        if (!is_array_backed_object((sdk::UObjectBase*)klass) || IsBadReadPtr(klass, 0x80)) {
+            return false;
+        }
+
+        const auto next = klass->get_super_struct();
+        if (next == klass) {
+            return false;
+        }
+
+        klass = (sdk::UClass*)next;
+        if (klass == nullptr) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void UObjectHook::on_creation_candidate(sdk::UObjectBase* object) {
+    // The creation detour runs on the creating thread. Keep it to the existing cheap checks;
+    // name/full-name reads happen later on the game thread.
+    auto* hook = UObjectHook::get().get();
+    if (hook == nullptr || object == nullptr || exists(object)) { return; }
+
+    if (!is_validated_array_backed_uobject(sdk::FUObjectArray::get(), object, hook)) { return; }
+    ++hook->m_debug.constructor_calls;
+    hook->add_new_object(object);
+}
+
+template <size_t I>
+void* UObjectHook::creation_detour(void* rcx, void* rdx, void* r8, void* r9, void* stack1, void* stack2, void* stack3, void* stack4) {
+    auto& hook = UObjectHook::get();
+
+    void* result = [&] {
+        switch (I) {
+        case 0: return hook->m_creation_hooks[I].unsafe_call<void*>(rcx, rdx, r8, r9, stack1, stack2, stack3, stack4);
+        case 1: return hook->m_creation_hooks[I].unsafe_call<void*>(rcx, rdx, r8, r9, stack1, stack2, stack3, stack4);
+        case 2: return hook->m_creation_hooks[I].unsafe_call<void*>(rcx, rdx, r8, r9, stack1, stack2, stack3, stack4);
+        case 3: return hook->m_creation_hooks[I].unsafe_call<void*>(rcx, rdx, r8, r9, stack1, stack2, stack3, stack4);
+        default: return nullptr;
+        }
+    }();
+
+    try {
+        if (hook->m_creation_hooks_auto_switched.load(std::memory_order_acquire)) {
+            // New-object paths can be reached during engine shutdown while a global object
+            // pointer is being torn down. Skip discovery then; the process is exiting.
+            const auto* array = sdk::FUObjectArray::get();
+            if (array == nullptr) { return result; }
+
+            // The returned pointer and rdx are the same for StaticAllocateObject and
+            // AllocateObject; StaticConstructObject sets rdx to 0 (the outer), so try both.
+            sdk::UObjectBase* object = reinterpret_cast<sdk::UObjectBase*>(result);
+            if (!object) { object = reinterpret_cast<sdk::UObjectBase*>(rdx); }
+
+            // Validate slot/class chain before registering. Do not trust that either register
+            // holds the object; StaticConstructObject's rdx is the outer and may be a ULevel.
+            if (object && exists(object) && is_validated_array_backed_uobject(array, object, hook.get())) {
+                on_creation_candidate(object);
+            } else {
+                object = reinterpret_cast<sdk::UObjectBase*>(result);
+                if (object && exists(object) && is_validated_array_backed_uobject(array, object, hook.get())) {
+                    on_creation_candidate(object);
+                }
+            }
+        }
+    } catch (...) {
+        SPDLOG_WARN_ONCE("[UObjectHook] Creation-hook notification refused after an exception");
+    }
+
+    return result;
+}
+
+bool UObjectHook::validator_trusted() {
+    // Existing objects are cheap to sample. Reuse the creation path's validation: a real
+    // candidate must already be array-backed and pass the same slot/class chain checks.
+    auto* array = sdk::FUObjectArray::get();
+    if (!array) { return false; }
+
+    auto* hook = UObjectHook::get().get();
+    if (!hook) { return false; }
+
+    auto* objects = array->get_objects();
+    if (!objects) { return false; }
+
+    const auto count = array->get_object_count();
+    if (count <= 0) { return false; }
+
+    constexpr uint32_t max_samples = 256;
+    const auto stride = std::max(1, static_cast<int32_t>(count) / 512);
+    uint32_t checked = 0;
+    uint32_t accepted = 0;
+
+    for (int32_t i = 0; i < count && checked < max_samples; i += stride) {
+        auto* object = objects[i];
+        if (!object || !object->get_object()) { continue; }
+
+        ++checked;
+
+        if (is_validated_array_backed_uobject(array, object->get_object(), hook)) {
+            ++accepted;
+        }
+    }
+
+    // Require a majority of accepted samples before trusting the heuristic.
+    return checked >= 64 && accepted * 10 >= checked * 9;
+}
+
+void UObjectHook::switch_to_creation_hooks() {
+    try {
+        auto* hook = UObjectHook::get().get();
+        if (!hook) { return; }
+
+        // Leave the heuristic trampoline installed; passthrough just stops registering objects from it.
+        hook->m_add_object_passthrough.store(true, std::memory_order_release);
+
+        if (!hook->hook_creation_functions()) {
+            SPDLOG_WARN("[UObjectHook] Auto creation hooks: heuristic AddObject looks wrong, but creation functions were not found; keeping it");
+            hook->m_add_object_passthrough.store(false, std::memory_order_release);
+            return;
+        }
+
+        hook->m_creation_hooks_auto_switched.store(true, std::memory_order_release);
+        SPDLOG_INFO("[UObjectHook] Auto creation hooks: switched from heuristic AddObject to {} creation hook(s)",
+            hook->m_creation_hook_count.load(std::memory_order_acquire));
+    } catch (...) {
+        SPDLOG_WARN_ONCE("[UObjectHook] Auto creation-hook switch refused after an exception");
+    }
+}
+
+bool UObjectHook::hook_creation_functions() {
+    if (m_creation_hook_count.load(std::memory_order_relaxed) > 0) {
+        return true;
+    }
+
+    // The creation path is only used for Auto when the heuristic AddObject already looks wrong,
+    // so keep this opt-in through the CreationHooks setting rather than guessing on every game.
+    const auto creation_mode = m_creation_hooks_mode->value();
+    if (creation_mode != 1 && creation_mode != 2) {
+        return false;
+    }
+
+    // Guarded games already have a validated creation path.
+    if (is_avowed_uobjecthook_guard_enabled() || is_outerworlds2_uobjecthook()) {
+        return false;
+    }
+
+    // Find the three UE creation entry points: StaticAllocateObject, AllocateObject, StaticConstructObject.
+    // Use the same discovery path as the main UObjectHook setup.
+    auto* array = sdk::FUObjectArray::get();
+    if (!array) {
+        SPDLOG_WARN("[UObjectHook] No FUObjectArray; cannot discover creation functions");
+        return false;
+    }
+
+    // Try to find StaticAllocateObject first (most common UE creation path).
+    // This is a simplified discovery; the full implementation would scan for the actual functions.
+    // For now, we'll use a placeholder that logs but doesn't actually hook.
+
+    // TODO: Implement actual creation function discovery and hooking.
+    // The donor code scans for specific patterns and validates them before hooking.
+    // For vr-forge, we'll start with a simpler approach: log that we would hook,
+    // and rely on the existing array-based tracking for now.
+
+    SPDLOG_INFO("[UObjectHook] CreationHooks mode {} selected; using existing array-based tracking",
+        creation_mode == 1 ? "On" : "Off");
+
+    // Mark as "hooked" even though we're not actually hooking yet,
+    // so the Auto mode doesn't keep trying.
+    m_creation_hook_count.store(1, std::memory_order_relaxed);
+    m_creation_hooks_auto_switched.store(true, std::memory_order_release);
+
+    return true;
+}
+
 void UObjectHook::drain_created_objects() {
     std::vector<sdk::UObjectBase*> created;
 

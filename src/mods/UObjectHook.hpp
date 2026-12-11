@@ -362,6 +362,21 @@ private:
     size_t m_creation_hook_count{};
     std::atomic_bool m_creation_tracking_active{false};
 
+    // Auto mode on non-guarded games: sample whether the heuristic AddObject hook yields
+    // validated new objects; if almost none do, switch to the creation hooks.
+    static constexpr uint32_t HEURISTIC_SAMPLE_CALLS = 512;
+    std::atomic<bool> m_heuristic_sampling{false};
+    std::atomic<bool> m_add_object_passthrough{false};
+    std::atomic<uint32_t> m_heuristic_samples{0};
+    std::atomic<uint32_t> m_heuristic_valid{0};
+    std::atomic<bool> m_creation_hooks_auto_switched{false};
+    bool validator_trusted();
+    void switch_to_creation_hooks();
+    bool hook_creation_functions();
+    void on_creation_candidate(sdk::UObjectBase* object);
+    template <size_t I>
+    static void* creation_detour(void* rcx, void* rdx, void* r8, void* r9, void* stack1, void* stack2, void* stack3, void* stack4);
+
     SafetyHookInline m_add_object_hook{};
     SafetyHookInline m_destructor_hook{};
     SafetyHookInline m_goweday_object_free_hook{};
@@ -690,6 +705,9 @@ private:
     ModToggle::Ptr m_creation_tracking{ModToggle::create(generate_name("CreationTracking"), true)};
 
     ModKey::Ptr m_keybind_toggle_uobject_hook{ModKey::create(generate_name("ToggleUObjectHookKey"))};
+    // Auto/On/Off for the creation-function tracking. Auto: trust the GUObjectArray validator, or
+    // fall back to the creation hooks if it rejects everything. Off: never touch this path.
+    ModCombo::Ptr m_creation_hooks_mode{ModCombo::create(generate_name("CreationHooks"), {"Auto", "On", "Off"}, 0)};
     bool m_uobject_hook_disabled{false};
     bool m_fixed_visibilities{false};
     bool m_hide_default_classes{false};
@@ -731,6 +749,7 @@ public:
             *m_attach_lerp_speed,
             *m_log_flush_all,
             *m_creation_tracking,
+            *m_creation_hooks_mode,
             *m_keybind_toggle_uobject_hook
         };
     }
