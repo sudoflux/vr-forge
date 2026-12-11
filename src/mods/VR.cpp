@@ -10448,6 +10448,10 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         m_show_fps->draw("Show FPS");
         m_show_statistics->draw("Show Engine Statistics");
         m_enable_hitch_diagnostics->draw("Enable Hitch Diagnostics");
+        m_rife_frame_generation->draw("RIFE frame generation (experimental, D3D12)");
+        if (m_rife_frame_generation->value()) {
+            ImGui::TextWrapped("Loads the RIFE model on the GPU after the next VR reset and logs a self-test under [RIFE]. It does not generate frames yet.");
+        }
         m_ktjl_openxr_factory_repair->draw("KTJL OpenXR DXGI repair (next launch)");
         if (m_ktjl_openxr_factory_repair->value()) {
             ImGui::TextWrapped("Opt-in for the validated KTJL DX12 + WMR runtime only. Restart the game to test. OpenVR and the game's DXGI route are unchanged.");

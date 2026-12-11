@@ -521,8 +521,8 @@ private:
     uint64_t m_swapchain_recreate_count{};
     uint32_t m_last_swapchain_recreate_reasons{};
     
-    // RIFE frame generation for optical flow interpolation
+    // RIFE frame generation for optical flow interpolation (experimental, off by default)
     std::unique_ptr<RIFEFrameGenerator> m_rife_generator{};
-    bool m_rife_initialized{false};
+    bool m_rife_init_failed{false}; // do not retry on every reset; cleared when the option is turned off
 };
 } // namespace vrmod

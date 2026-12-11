@@ -840,6 +840,10 @@ public:
         return m_enable_hitch_diagnostics->value();
     }
 
+    bool is_rife_frame_generation_enabled() const {
+        return m_rife_frame_generation->value();
+    }
+
     bool is_ahud_compatibility_enabled() const {
         if (uevr::nascar::is_target()) { return false; }
         return m_compatibility_ahud->value();
@@ -1591,6 +1595,8 @@ private:
     nlohmann::json m_health_snapshot{};
     uint64_t m_health_cvar_revision{};
     const ModToggle::Ptr m_enable_hitch_diagnostics{ ModToggle::create(generate_name("EnableHitchDiagnostics"), false, true) };
+    // Experimental. Loads the RIFE model on a Vulkan compute device; no frames are generated yet.
+    const ModToggle::Ptr m_rife_frame_generation{ ModToggle::create(generate_name("RIFEFrameGeneration"), false, true) };
     const ModToggle::Ptr m_ktjl_openxr_factory_repair{ ModToggle::create(generate_name("KTJLOpenXRFactoryRepair"), false, true) };
     const ModToggle::Ptr m_decoupled_pitch{ ModToggle::create(generate_name("DecoupledPitch"), false) };
     const ModToggle::Ptr m_decoupled_pitch_ui_adjust{ ModToggle::create(generate_name("DecoupledPitchUIAdjust"), true) };
@@ -1980,6 +1986,7 @@ public:
             *m_enable_gui,
             *m_enable_depth,
             *m_enable_hitch_diagnostics,
+            *m_rife_frame_generation,
             *m_ktjl_openxr_factory_repair,
             *m_decoupled_pitch,
             *m_decoupled_pitch_ui_adjust,

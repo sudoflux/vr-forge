@@ -1,48 +1,102 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "RIFEInference.hpp"
-#include <spdlog/spdlog.h>
-#include <cstring>
+
 #include <algorithm>
-#include <fstream>
-#include <net/ncnn.h>
-#include <vulkan/vulkan.h>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <optional>
 
-// Vulkan function pointers (loaded dynamically)
-namespace {
-    // Instance functions
-    PFN_vkCreateInstance vkCreateInstance = nullptr;
-    PFN_vkDestroyInstance vkDestroyInstance = nullptr;
-    PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices = nullptr;
-    PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties = nullptr;
-    
-    // Device functions
-    PFN_vkCreateDevice vkCreateDevice = nullptr;
-    PFN_vkDestroyDevice vkDestroyDevice = nullptr;
-    PFN_vkGetDeviceQueue vkGetDeviceQueue = nullptr;
-    PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
-    PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
-    PFN_vkDestroyCommandPool vkDestroyCommandPool = nullptr;
-    PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers = nullptr;
-    PFN_vkFreeCommandBuffers vkFreeCommandBuffers = nullptr;
-}
+#include <spdlog/spdlog.h>
 
-// Load Vulkan function pointers from the loader
-bool load_vulkan_functions() {
-    // On Windows, we need to load Vulkan functions dynamically
-    // For now, we'll use the static loader functions
-    // In a full implementation, this would use vkGetInstanceProcAddr, etc.
-    
-    // For now, just return true - the actual Vulkan functions will be linked
-    // at build time via the Vulkan loader library
-    return true;
-}
+#include "Framework.hpp"
+#include "rife/RifeNet.hpp"
 
 namespace vrmod {
+namespace {
+
+std::string to_utf8(const std::filesystem::path& path) {
+    const auto u8 = path.u8string();
+    return std::string{u8.begin(), u8.end()};
+}
+
+// Directory holding this DLL (UEVRBackend.dll), not the game's executable.
+std::optional<std::filesystem::path> get_own_module_directory() {
+    static const int anchor = 0;
+
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&anchor),
+            &self) ||
+        self == nullptr) {
+        return std::nullopt;
+    }
+
+    std::wstring buffer(MAX_PATH, L'\0');
+
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(self, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return std::nullopt;
+        }
+
+        if (length < buffer.size()) {
+            buffer.resize(length);
+            break;
+        }
+
+        if (buffer.size() >= 32768) {
+            return std::nullopt;
+        }
+
+        buffer.resize(buffer.size() * 2);
+    }
+
+    return std::filesystem::path{buffer}.parent_path();
+}
+
+// Looks for models/rife-v4.6 beside the DLL (the build copies it there), then in the
+// UnrealVRMod folder shared by every game.
+std::optional<std::filesystem::path> find_model_directory(std::string& searched) {
+    std::vector<std::filesystem::path> candidates{};
+
+    if (const auto own_dir = get_own_module_directory()) {
+        candidates.push_back(*own_dir / "models" / "rife-v4.6");
+    }
+
+    candidates.push_back(Framework::get_persistent_dir().parent_path() / "models" / "rife-v4.6");
+
+    for (const auto& candidate : candidates) {
+        std::error_code ec{};
+        if (std::filesystem::exists(candidate / "flownet.param", ec) && std::filesystem::exists(candidate / "flownet.bin", ec)) {
+            return candidate;
+        }
+
+        if (!searched.empty()) {
+            searched += "; ";
+        }
+        searched += to_utf8(candidate);
+    }
+
+    return std::nullopt;
+}
+
+double elapsed_ms(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+} // namespace
 
 // ============================================================================
 // RIFEInference Implementation
 // ============================================================================
 
-RIFEInference::RIFEInference() {
+RIFEInference::RIFEInference()
+    : m_net{std::make_unique<rife::Net>()} {
     m_fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (m_fence_event == nullptr) {
         SPDLOG_ERROR("[RIFE] Failed to create fence event");
@@ -50,19 +104,13 @@ RIFEInference::RIFEInference() {
 }
 
 RIFEInference::~RIFEInference() {
-    // Cleanup Vulkan resources
-    if (m_vulkan_state) {
-        if (m_vulkan_state->command_pool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(m_vulkan_state->device, m_vulkan_state->command_pool, nullptr);
-        }
-        if (m_vulkan_state->device != VK_NULL_HANDLE) {
-            vkDestroyDevice(m_vulkan_state->device, nullptr);
-        }
-        if (m_vulkan_state->instance != VK_NULL_HANDLE) {
-            vkDestroyInstance(m_vulkan_state->instance, nullptr);
-        }
+    // The loader uses m_net, so it has to finish before anything is torn down.
+    if (m_loader.joinable()) {
+        m_loader.join();
     }
-    
+
+    release_d3d12_resources();
+
     if (m_fence_event != nullptr) {
         CloseHandle(m_fence_event);
         m_fence_event = nullptr;
@@ -73,327 +121,216 @@ bool RIFEInference::initialize(
     ID3D12Device* device,
     ID3D12CommandQueue* queue,
     const Config& config) {
-    
+
+    if (device == nullptr || queue == nullptr) {
+        SPDLOG_ERROR("[RIFE] No D3D12 device or command queue");
+        return false;
+    }
+
+    if (config.width == 0 || config.height == 0) {
+        SPDLOG_ERROR("[RIFE] Invalid resolution: {}x{}", config.width, config.height);
+        return false;
+    }
+
+    if (config.eye_count != 1 && config.eye_count != 2) {
+        SPDLOG_ERROR("[RIFE] Invalid eye count: {}", config.eye_count);
+        return false;
+    }
+
+    if (model_state() == ModelState::Failed) {
+        // The loader already logged why.
+        return false;
+    }
+
+    release_d3d12_resources();
+
     m_device = device;
     m_queue = queue;
     m_config = config;
-
-    if (m_config.width == 0 || m_config.height == 0) {
-        SPDLOG_ERROR("[RIFE] Invalid resolution: {}x{}", m_config.width, m_config.height);
-        return false;
-    }
-
-    if (m_config.width % 32 != 0 || m_config.height % 32 != 0) {
-        SPDLOG_ERROR("[RIFE] Resolution must be multiple of 32: {}x{}", m_config.width, m_config.height);
-        return false;
-    }
+    m_config.interpolation_fraction = std::clamp(config.interpolation_fraction, 0.05f, 0.95f);
 
     // Create fence for synchronization
-    HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence));
+    const HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence));
     if (FAILED(hr)) {
-        SPDLOG_ERROR("[RIFE] Failed to create fence: HRESULT={}", static_cast<unsigned long>(hr));
-        return false;
-    }
-
-    // Setup Vulkan interop (placeholder for ncnn integration)
-    if (!setup_vulkan_interop()) {
-        SPDLOG_ERROR("[RIFE] Failed to setup Vulkan interop");
-        return false;
-    }
-
-    // Load RIFE model
-    if (!load_rife_model()) {
-        SPDLOG_ERROR("[RIFE] Failed to load RIFE model");
+        SPDLOG_ERROR("[RIFE] Failed to create fence: HRESULT={:#010x}", static_cast<uint32_t>(hr));
+        release_d3d12_resources();
         return false;
     }
 
     // Prepare inference buffers
     if (!prepare_inference_buffers()) {
         SPDLOG_ERROR("[RIFE] Failed to prepare inference buffers");
+        release_d3d12_resources();
         return false;
     }
 
-    m_initialized = true;
-    m_engine_loaded = true;
+    m_d3d12_ready = true;
 
-    SPDLOG_INFO("[RIFE] Initialized successfully: {}x{} eyes={} fp16={}",
+    // Loading builds every Vulkan compute pipeline and can take seconds, so it never runs here.
+    start_model_load();
+
+    SPDLOG_INFO("[RIFE] Attached to D3D12: {}x{} eyes={} fp16={}",
         m_config.width, m_config.height, m_config.eye_count, m_config.use_fp16);
 
     return true;
 }
 
-bool RIFEInference::load_rife_model() {
-    // Load the RIFE model using ncnn.
-    // The model consists of:
-    // - flow.ncnn.param: Model architecture
-    // - flow.ncnn.bin: Model weights
-    // - warp.spirv: SPIR-V shader for warp operation (optional, for fused warp)
-    
-    SPDLOG_INFO("[RIFE] Loading RIFE model via ncnn");
-    
-    // Create ncnn Vulkan state
-    if (!m_vulkan_state) {
-        m_vulkan_state = std::make_unique<VulkanState>();
+void RIFEInference::release_d3d12_resources() {
+    m_d3d12_ready = false;
+
+    for (auto& handle : m_shared_handles) {
+        if (handle != nullptr) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
     }
-    
-    // Initialize ncnn Vulkan
-    ncnn::Option opt;
-    opt.num_threads = 4;  // Use 4 threads for inference
-    opt.use_vulkan_compute = true;
-    opt.use_fp16_packed = m_config.use_fp16;
-    opt.use_fp16_storage = m_config.use_fp16;
-    opt.use_fp16_arithmetic = m_config.use_fp16;
-    opt.blob_allocator = nullptr;  // Use default allocator
-    
-    // Load the model from the assets directory
-    // The model files should be in the same directory as the DLL
-    wchar_t exe_path[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    std::wstring exe_dir = exe_path;
-    size_t last_slash = exe_dir.find_last_of(L"\\/");
-    if (last_slash != std::wstring::npos) {
-        exe_dir = exe_dir.substr(0, last_slash);
+
+    for (auto& buffer : m_input_buffers) {
+        buffer.Reset();
     }
-    
-    std::wstring param_path = exe_dir + L"\\models\\rife-v4.6\\flownet.param";
-    std::wstring bin_path = exe_dir + L"\\models\\rife-v4.6\\flownet.bin";
-    
-    // Convert wide string to narrow string for ncnn
-    int param_len = WideCharToMultiByte(CP_UTF8, 0, param_path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string param_path_utf8(param_len, 0);
-    WideCharToMultiByte(CP_UTF8, 0, param_path.c_str(), -1, &param_path_utf8[0], param_len, nullptr, nullptr);
-    
-    int bin_len = WideCharToMultiByte(CP_UTF8, 0, bin_path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string bin_path_utf8(bin_len, 0);
-    WideCharToMultiByte(CP_UTF8, 0, bin_path.c_str(), -1, &bin_path_utf8[0], bin_len, nullptr, nullptr);
-    
-    // Create ncnn net
-    ncnn::Net* net = new ncnn::Net();
-    net->opt = opt;
-    
-    // Load the model
-    int ret = net->load_param(param_path_utf8.c_str());
-    if (ret != 0) {
-        SPDLOG_ERROR("[RIFE] Failed to load ncnn param: {}", ret);
-        delete net;
-        return false;
-    }
-    
-    ret = net->load_model(bin_path_utf8.c_str());
-    if (ret != 0) {
-        SPDLOG_ERROR("[RIFE] Failed to load ncnn model: {}", ret);
-        delete net;
-        return false;
-    }
-    
-    // Store the net in our Vulkan state
-    m_vulkan_state->ncnn_net = net;
-    
-    // Create extractor for inference
-    ncnn::Extractor* extractor = net->create_extractor();
-    extractor->opt = opt;
-    
-    // Set the extractor in the Vulkan state
-    // Note: We'll need to manage the extractor lifecycle properly
-    // For now, we'll create it on demand in the inference function
-    
-    SPDLOG_INFO("[RIFE] Successfully loaded RIFE model");
-    return true;
+
+    m_pipeline.reset();
+    m_fence.Reset();
+    m_fence_value = 0;
+    m_queue.Reset();
+    m_device.Reset();
 }
 
-bool RIFEInference::setup_vulkan_interop() {
-    // Setup Vulkan interop for D3D12 shared memory.
-    // This enables zero-copy inference using Vulkan compute.
-    
-    SPDLOG_INFO("[RIFE] Setting up Vulkan interop");
-    
-    // Load Vulkan function pointers
-    if (!load_vulkan_functions()) {
-        SPDLOG_ERROR("[RIFE] Failed to load Vulkan functions");
-        return false;
+void RIFEInference::start_model_load() {
+    auto expected = ModelState::NotStarted;
+    if (!m_model_state.compare_exchange_strong(expected, ModelState::Loading)) {
+        return; // already loading, loaded or failed
     }
-    
-    // Create Vulkan instance
-    VkInstanceCreateInfo instance_create_info{};
-    instance_create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    
-    // Enable D3D12 external memory extensions
-    const char* extensions[] = {
-        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
-        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
-    };
-    instance_create_info.enabledExtensionCount = 4;
-    instance_create_info.ppEnabledExtensionNames = extensions;
-    
-    VkApplicationInfo app_info{};
-    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app_info.pApplicationName = "UEVRBackend";
-    app_info.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    app_info.pEngineName = "UEVR";
-    app_info.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    app_info.apiVersion = VK_API_VERSION_1_2;
-    instance_create_info.pApplicationInfo = &app_info;
-    
-    VkResult result = vkCreateInstance(&instance_create_info, nullptr, &m_vulkan_state->instance);
-    if (result != VK_SUCCESS) {
-        SPDLOG_ERROR("[RIFE] Failed to create Vulkan instance: {}", result);
-        return false;
+
+    m_loader = std::thread{&RIFEInference::load_model_worker, this, m_config.use_fp16};
+}
+
+void RIFEInference::load_model_worker(bool use_fp16) {
+    try {
+        std::string searched{};
+        const auto model_dir = find_model_directory(searched);
+
+        if (!model_dir) {
+            SPDLOG_ERROR("[RIFE] Model files flownet.param/flownet.bin not found. Looked in: {}", searched);
+            m_model_state.store(ModelState::Failed, std::memory_order_release);
+            return;
+        }
+
+        SPDLOG_INFO("[RIFE] Loading model from {}", to_utf8(*model_dir));
+
+        // Real-time use needs the GPU; the CPU path is orders of magnitude too slow.
+        rife::NetOptions options{};
+        options.use_gpu = true;
+        options.allow_cpu_fallback = false;
+        options.use_fp16 = use_fp16;
+
+        std::string error{};
+        const auto load_start = std::chrono::steady_clock::now();
+
+        if (!m_net->load(*model_dir, options, error)) {
+            SPDLOG_ERROR("[RIFE] Failed to load model: {}", error);
+            m_model_state.store(ModelState::Failed, std::memory_order_release);
+            return;
+        }
+
+        SPDLOG_INFO("[RIFE] Model loaded on {} in {:.0f} ms", m_net->device_name(), elapsed_ms(load_start));
+
+        if (!run_self_test(error)) {
+            SPDLOG_ERROR("[RIFE] Self-test failed: {}", error);
+            m_model_state.store(ModelState::Failed, std::memory_order_release);
+            return;
+        }
+
+        m_model_state.store(ModelState::Ready, std::memory_order_release);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("[RIFE] Exception while loading the model: {}", e.what());
+        m_model_state.store(ModelState::Failed, std::memory_order_release);
+    } catch (...) {
+        SPDLOG_ERROR("[RIFE] Unknown exception while loading the model");
+        m_model_state.store(ModelState::Failed, std::memory_order_release);
     }
-    
-    // Enumerate physical devices
-    uint32_t device_count = 0;
-    vkEnumeratePhysicalDevices(m_vulkan_state->instance, &device_count, nullptr);
-    if (device_count == 0) {
-        SPDLOG_ERROR("[RIFE] No Vulkan devices found");
-        return false;
-    }
-    
-    std::vector<VkPhysicalDevice> physical_devices(device_count);
-    vkEnumeratePhysicalDevices(m_vulkan_state->instance, &device_count, physical_devices.data());
-    
-    // Find a device that supports D3D12 external memory
-    m_vulkan_state->physical_device = VK_NULL_HANDLE;
-    for (auto device : physical_devices) {
-        uint32_t extension_count = 0;
-        vkEnumerateDeviceExtensionProperties(device, nullptr, &extension_count, nullptr);
-        std::vector<VkExtensionProperties> extensions(extension_count);
-        vkEnumerateDeviceExtensionProperties(device, nullptr, &extension_count, extensions.data());
-        
-        bool supports_d3d12 = false;
-        for (const auto& ext : extensions) {
-            if (strcmp(ext.extensionName, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) == 0) {
-                supports_d3d12 = true;
-                break;
+}
+
+// One small real inference, so "ready" means the whole path ran on this GPU.
+// Kept small on purpose: a full eye-resolution run needs a lot of VRAM and would compete
+// with the game. tests/RifeSmokeTest.cpp measures full-size timings outside the game.
+bool RIFEInference::run_self_test(std::string& error) {
+    constexpr int size = 256;
+    constexpr float shift = 8.0f;
+    constexpr size_t plane = static_cast<size_t>(size) * size;
+
+    std::vector<float> a(3 * plane);
+    std::vector<float> b(3 * plane);
+    std::vector<float> out(3 * plane);
+
+    for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < size; ++y) {
+            for (int x = 0; x < size; ++x) {
+                const size_t i = plane * c + static_cast<size_t>(y) * size + x;
+                a[i] = 0.5f + 0.5f * std::sin(x * 0.11f + y * 0.05f + c);
+                b[i] = 0.5f + 0.5f * std::sin((x - shift) * 0.11f + y * 0.05f + c);
             }
         }
-        
-        if (supports_d3d12) {
-            m_vulkan_state->physical_device = device;
-            break;
+    }
+
+    // The first run includes one-time warm-up, so time the second.
+    if (!m_net->interpolate(a.data(), b.data(), size, size, 0.5f, out.data(), error)) {
+        return false;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    if (!m_net->interpolate(a.data(), b.data(), size, size, 0.5f, out.data(), error)) {
+        return false;
+    }
+    const auto ms = elapsed_ms(start);
+
+    for (const float value : out) {
+        if (!std::isfinite(value)) {
+            error = "output contains non-finite values";
+            return false;
         }
     }
-    
-    if (m_vulkan_state->physical_device == VK_NULL_HANDLE) {
-        SPDLOG_ERROR("[RIFE] No Vulkan device supports D3D12 external memory");
-        return false;
-    }
-    
-    // Create logical device
-    float queue_priority = 1.0f;
-    VkDeviceQueueCreateInfo queue_create_info{};
-    queue_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queue_create_info.queueFamilyIndex = 0;  // TODO: Find correct queue family
-    queue_create_info.queueCount = 1;
-    queue_create_info.pQueuePriorities = &queue_priority;
-    
-    const char* device_extensions[] = {
-        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
-    };
-    
-    VkDeviceCreateInfo device_create_info{};
-    device_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    device_create_info.queueCreateInfoCount = 1;
-    device_create_info.pQueueCreateInfos = &queue_create_info;
-    device_create_info.enabledExtensionCount = 3;
-    device_create_info.ppEnabledExtensionNames = device_extensions;
-    
-    result = vkCreateDevice(m_vulkan_state->physical_device, &device_create_info, nullptr, &m_vulkan_state->device);
-    if (result != VK_SUCCESS) {
-        SPDLOG_ERROR("[RIFE] Failed to create Vulkan device: {}", result);
-        return false;
-    }
-    
-    // Get device queue
-    vkGetDeviceQueue(m_vulkan_state->device, 0, 0, &m_vulkan_state->queue);
-    
-    // Get memory properties to find compatible memory type for D3D12 import
-    vkGetPhysicalDeviceMemoryProperties(m_vulkan_state->physical_device, &m_vulkan_state->memory_properties);
-    
-    // Find a memory type that supports D3D12 external memory
-    // We need device-local memory that can be imported from D3D12
-    for (uint32_t i = 0; i < m_vulkan_state->memory_properties.memoryTypeCount; ++i) {
-        if ((m_vulkan_state->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
-            m_vulkan_state->d3d12_memory_type_index = i;
-            break;
-        }
-    }
-    
-    if (m_vulkan_state->d3d12_memory_type_index == 0) {
-        SPDLOG_WARN("[RIFE] No device-local memory type found, using type 0");
-        m_vulkan_state->d3d12_memory_type_index = 0;
-    }
-    
-    // Create command pool for inference
-    VkCommandPoolCreateInfo pool_create_info{};
-    pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_create_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pool_create_info.queueFamilyIndex = 0;  // TODO: Find correct queue family
-    
-    result = vkCreateCommandPool(m_vulkan_state->device, &pool_create_info, nullptr, &m_vulkan_state->command_pool);
-    if (result != VK_SUCCESS) {
-        SPDLOG_ERROR("[RIFE] Failed to create command pool: {}", result);
-        return false;
-    }
-    
-    // Allocate command buffer
-    VkCommandBufferAllocateInfo alloc_info{};
-    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    alloc_info.commandPool = m_vulkan_state->command_pool;
-    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc_info.commandBufferCount = 1;
-    
-    result = vkAllocateCommandBuffers(m_vulkan_state->device, &alloc_info, &m_vulkan_state->command_buffer);
-    if (result != VK_SUCCESS) {
-        SPDLOG_ERROR("[RIFE] Failed to allocate command buffer: {}", result);
-        return false;
-    }
-    
-    SPDLOG_INFO("[RIFE] Vulkan interop setup complete");
+
+    SPDLOG_INFO("[RIFE] Self-test passed: {}x{} interpolated in {:.1f} ms", size, size, ms);
     return true;
 }
 
 bool RIFEInference::prepare_inference_buffers() {
     // Create shared D3D12 resources for inference.
-    // These will be used for zero-copy interop with Vulkan.
-    
-    const uint64_t buffer_size = 
+    // These are the D3D12 half of a future zero-copy path; see the note in the header about
+    // what the Vulkan half still needs.
+
+    const uint64_t buffer_size =
         static_cast<uint64_t>(m_config.width) * m_config.height * 3 * m_config.eye_count * 2; // FP16 RGB
-    
+
     D3D12_HEAP_PROPERTIES heap_props{};
     heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
-    
+
     D3D12_RESOURCE_DESC resource_desc{};
     resource_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     resource_desc.Width = buffer_size;
     resource_desc.Height = 1;
     resource_desc.DepthOrArraySize = 1;
     resource_desc.MipLevels = 1;
+    resource_desc.Format = DXGI_FORMAT_UNKNOWN;
     resource_desc.SampleDesc.Count = 1;
     resource_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     resource_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    
-    // Create shared heap for interop
-    D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_SHARED;
-    
-    for (int i = 0; i < 3; ++i) {
+
+    for (size_t i = 0; i < m_input_buffers.size(); ++i) {
         HRESULT hr = m_device->CreateCommittedResource(
             &heap_props,
-            heap_flags,
+            D3D12_HEAP_FLAG_SHARED,
             &resource_desc,
             D3D12_RESOURCE_STATE_COMMON,
             nullptr,
             IID_PPV_ARGS(&m_input_buffers[i]));
-        
+
         if (FAILED(hr)) {
-            SPDLOG_ERROR("[RIFE] Failed to create input buffer {}: HRESULT={}",
-                i, static_cast<unsigned long>(hr));
+            SPDLOG_ERROR("[RIFE] Failed to create input buffer {}: HRESULT={:#010x}", i, static_cast<uint32_t>(hr));
             return false;
         }
-        
+
         // Create shared handle for Vulkan interop
         HANDLE handle = nullptr;
         hr = m_device->CreateSharedHandle(
@@ -402,19 +339,15 @@ bool RIFEInference::prepare_inference_buffers() {
             GENERIC_ALL,
             nullptr,
             &handle);
-        
+
         if (FAILED(hr)) {
-            SPDLOG_ERROR("[RIFE] Failed to create shared handle for buffer {}: HRESULT={}",
-                i, static_cast<unsigned long>(hr));
+            SPDLOG_ERROR("[RIFE] Failed to create shared handle for buffer {}: HRESULT={:#010x}", i, static_cast<uint32_t>(hr));
             return false;
         }
-        
-        // Store the handle (we'll need to duplicate it for the worker process)
-        if (i < 2) {
-            m_shared_handles[i] = handle;
-        }
+
+        m_shared_handles[i] = handle;
     }
-    
+
     SPDLOG_INFO("[RIFE] Prepared inference buffers: {} bytes each", buffer_size);
     return true;
 }
@@ -427,64 +360,55 @@ RIFEInference::InferenceResult RIFEInference::generate_interpolated_frame(
     ID3D12Resource* a_right,
     ID3D12Resource* b_right,
     ID3D12Resource* output_right) {
-    
+
     InferenceResult result;
-    
+
     if (!is_ready()) {
-        SPDLOG_WARN("[RIFE] Not ready for inference");
         return result;
     }
-    
+
+    if (a_left == nullptr || b_left == nullptr || output_left == nullptr) {
+        ++m_stats.failure_count;
+        return result;
+    }
+
     const auto start = std::chrono::steady_clock::now();
-    
-    // Get the ncnn net from Vulkan state
-    ncnn::Net* net = static_cast<ncnn::Net*>(m_vulkan_state->ncnn_net);
-    if (!net) {
-        SPDLOG_ERROR("[RIFE] ncnn net not initialized");
-        result.failure_count++;
-        return result;
-    }
-    
-    // Create extractor for this inference
-    ncnn::Extractor extractor = net->create_extractor();
-    extractor.opt = m_vulkan_state->ncnn_net->opt;
-    
+
     // TODO: Implement actual RIFE inference pipeline
-    // This is a complex operation that involves:
+    // The model itself runs (rife::Net::interpolate); what is missing is getting D3D12
+    // frames into and out of it:
     // 1. Copy input frames to shared buffers
     // 2. Pack buffers for ncnn input
     // 3. Run optical flow inference
     // 4. Unpack results
-    // 5. Apply warp operation to generate interpolated frame
-    // 6. Copy results to output buffers
-    
+    // 5. Copy results to output buffers
+    //
     // For now, we'll do a passthrough (copy input to output)
     // This allows the pipeline to work while we develop the actual inference.
-    
+
     // Copy left eye
-    commands.copy(a_left, output_left, 
+    commands.copy(a_left, output_left,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    
+
     // Copy right eye (if stereo)
-    if (m_config.eye_count == 2 && a_right && b_right && output_right) {
+    if (m_config.eye_count == 2 && a_right != nullptr && b_right != nullptr && output_right != nullptr) {
         commands.copy(a_right, output_right,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    
+
     commands.execute();
-    
-    const auto end = std::chrono::steady_clock::now();
-    result.elapsed_ms = std::chrono::duration<float, std::milli>(end - start).count();
+
+    result.elapsed_ms = static_cast<float>(elapsed_ms(start));
     result.success = true;
-    
+
     // Update stats
     m_stats.inference_count++;
-    m_stats.avg_inference_ms = 
+    m_stats.avg_inference_ms =
         (m_stats.avg_inference_ms * (m_stats.inference_count - 1) + result.elapsed_ms) / m_stats.inference_count;
-    m_stats.max_inference_ms = std::max(m_stats.max_inference_ms, static_cast<double>(result.elapsed_ms));
-    
+    m_stats.max_inference_ms = (std::max)(m_stats.max_inference_ms, static_cast<double>(result.elapsed_ms));
+
     return result;
 }
 
@@ -496,22 +420,24 @@ bool RIFEInference::update_resolution(uint32_t width, uint32_t height) {
     if (width == m_config.width && height == m_config.height) {
         return true;
     }
-    
-    // Resolution changed, need to reinitialize
-    m_initialized = false;
-    m_engine_loaded = false;
-    
-    // Release old resources
-    m_input_buffers.fill({});
-    m_shared_handles.fill({});
-    m_fence.Reset();
-    m_fence = nullptr;
-    
-    m_config.width = width;
-    m_config.height = height;
-    
-    // Reinitialize with new resolution
-    return initialize(m_device, m_queue, m_config);
+
+    if (m_device == nullptr || m_queue == nullptr) {
+        // Not attached; the next initialize() picks the new size up.
+        m_config.width = width;
+        m_config.height = height;
+        return true;
+    }
+
+    // Only the D3D12 buffers depend on the resolution; the model takes any size.
+    // initialize() releases the members first, so keep our own references across the call.
+    const ComPtr<ID3D12Device> device = m_device;
+    const ComPtr<ID3D12CommandQueue> queue = m_queue;
+
+    auto config = m_config;
+    config.width = width;
+    config.height = height;
+
+    return initialize(device.Get(), queue.Get(), config);
 }
 
 // ============================================================================
@@ -530,18 +456,21 @@ bool RIFEFrameGenerator::initialize(
     ID3D12CommandQueue* queue,
     uint32_t width,
     uint32_t height) {
-    
+
     m_width = width;
     m_height = height;
-    
-    RIFEInference::Config config;
+
+    RIFEInference::Config config = m_inference->get_config();
     config.width = width;
     config.height = height;
     config.eye_count = 2;
     config.use_fp16 = true;
-    config.interpolation_fraction = 0.5f;
-    
+
     return m_inference->initialize(device, queue, config);
+}
+
+void RIFEFrameGenerator::release_d3d12_resources() {
+    m_inference->release_d3d12_resources();
 }
 
 bool RIFEFrameGenerator::generate_frame(
@@ -549,25 +478,26 @@ bool RIFEFrameGenerator::generate_frame(
     ID3D12Resource* prev_frame,
     ID3D12Resource* curr_frame,
     ID3D12Resource* interp_frame) {
-    
+
     if (!is_active()) {
         return false;
     }
-    
+
     // For now, we're doing passthrough.
     // In the full implementation, this will use RIFE to interpolate
     // between prev_frame and curr_frame.
-    
+    //
+    // The frames here hold both eyes, so they go through as a single image.
     auto result = m_inference->generate_interpolated_frame(
         commands,
-        prev_frame,  // a_left
-        curr_frame,  // b_left
+        prev_frame,   // a_left
+        curr_frame,   // b_left
         interp_frame, // output_left
-        prev_frame,  // a_right (same for now)
-        curr_frame,  // b_right
-        interp_frame  // output_right
+        nullptr,      // a_right
+        nullptr,      // b_right
+        nullptr       // output_right
     );
-    
+
     return result.success;
 }
 

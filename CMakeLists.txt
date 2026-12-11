@@ -151,6 +151,26 @@ FetchContent_Declare(tracy
 )
 FetchContent_MakeAvailable(tracy)
 
+set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
+# OpenMP would make UEVRBackend.dll import vcomp140.dll; inference runs on the GPU anyway.
+set(NCNN_OPENMP OFF CACHE BOOL "" FORCE)
+# Match the /MT runtime the rest of the build uses.
+set(NCNN_BUILD_WITH_STATIC_CRT ON CACHE BOOL "" FORCE)
+set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+message(STATUS "Fetching ncnn (20241226)...")
+FetchContent_Declare(ncnn
+	GIT_REPOSITORY
+		"https://github.com/tencent/ncnn"
+	GIT_TAG
+		20241226
+)
+FetchContent_MakeAvailable(ncnn)
+
 set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 
 message(STATUS "Fetching directxtk (f5026eb34e7053b1aff325d38db107703f394974)...")
@@ -1381,6 +1401,51 @@ if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
 	unset(CMKR_SOURCES)
 endif()
 
+# Target rife-smoke-test
+if(UEVR_BUILD_COMPATIBILITY_TESTS) # compatibility-policy-tests
+	set(CMKR_TARGET rife-smoke-test)
+	set(rife-smoke-test_SOURCES "")
+
+	list(APPEND rife-smoke-test_SOURCES
+		"tests/RifeSmokeTest.cpp"
+		"src/mods/vr/rife/RifeNet.cpp"
+		"src/mods/vr/rife/RifeWarp.cpp"
+	)
+
+	list(APPEND rife-smoke-test_SOURCES
+		cmake.toml
+	)
+
+	set(CMKR_SOURCES ${rife-smoke-test_SOURCES})
+	add_executable(rife-smoke-test)
+
+	if(rife-smoke-test_SOURCES)
+		target_sources(rife-smoke-test PRIVATE ${rife-smoke-test_SOURCES})
+	endif()
+
+	get_directory_property(CMKR_VS_STARTUP_PROJECT DIRECTORY ${PROJECT_SOURCE_DIR} DEFINITION VS_STARTUP_PROJECT)
+	if(NOT CMKR_VS_STARTUP_PROJECT)
+		set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT rife-smoke-test)
+	endif()
+
+	source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${rife-smoke-test_SOURCES})
+
+	target_compile_features(rife-smoke-test PRIVATE
+		cxx_std_23
+	)
+
+	target_include_directories(rife-smoke-test PRIVATE
+		"src/"
+	)
+
+	target_link_libraries(rife-smoke-test PRIVATE
+		ncnn
+	)
+
+	unset(CMKR_TARGET)
+	unset(CMKR_SOURCES)
+endif()
+
 # Target vr-plugin-nullifier
 set(CMKR_TARGET vr-plugin-nullifier)
 set(vr-plugin-nullifier_SOURCES "")
@@ -1798,12 +1863,15 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/IXRTrackingSystemHook.cpp"
 	"src/mods/vr/KtjLOpenXRFactory.cpp"
 	"src/mods/vr/OverlayComponent.cpp"
+	"src/mods/vr/RIFEInference.cpp"
 	"src/mods/vr/RenderTargetPoolHook.cpp"
 	"src/mods/vr/SatisfactoryRuntime.cpp"
 	"src/mods/vr/UE57SlateSymbols.cpp"
 	"src/mods/vr/d3d12/CommandContext.cpp"
 	"src/mods/vr/d3d12/DirectXTK.cpp"
 	"src/mods/vr/d3d12/TextureContext.cpp"
+	"src/mods/vr/rife/RifeNet.cpp"
+	"src/mods/vr/rife/RifeWarp.cpp"
 	"src/mods/vr/runtimes/OpenVR.cpp"
 	"src/mods/vr/runtimes/OpenXR.cpp"
 	"src/render/D3D12Diagnostics.cpp"
@@ -1854,6 +1922,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/uobjecthook/SDKDumper.hpp"
 	"src/mods/vr/B1RendererEntry.hpp"
 	"src/mods/vr/BodycamTextureLayout.hpp"
+	"src/mods/vr/Borderlands4HudPanels.hpp"
 	"src/mods/vr/Borderlands4ReticleLayer.hpp"
 	"src/mods/vr/Borderlands4Slate.hpp"
 	"src/mods/vr/BreathedgeInventoryPolicy.hpp"
@@ -1932,6 +2001,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/Pre57SlateCode.hpp"
 	"src/mods/vr/Pre57SlateDiscovery.hpp"
 	"src/mods/vr/Pre57SlateSafety.hpp"
+	"src/mods/vr/RIFEInference.hpp"
 	"src/mods/vr/RenderTargetPoolHook.hpp"
 	"src/mods/vr/SWZeroCompanyBinary.hpp"
 	"src/mods/vr/SatisfactoryModular.hpp"
@@ -1967,6 +2037,8 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/d3d12/CommandContext.hpp"
 	"src/mods/vr/d3d12/DirectXTK.hpp"
 	"src/mods/vr/d3d12/TextureContext.hpp"
+	"src/mods/vr/rife/RifeNet.hpp"
+	"src/mods/vr/rife/RifeWarp.hpp"
 	"src/mods/vr/runtimes/OpenVR.hpp"
 	"src/mods/vr/runtimes/OpenXR.hpp"
 	"src/mods/vr/runtimes/VRRuntime.hpp"
@@ -2071,6 +2143,7 @@ target_link_libraries(uevr PUBLIC
 	asmjit
 	luavrlib
 	pdafwmod
+	ncnn
 )
 
 target_link_libraries(uevr PUBLIC
@@ -2114,6 +2187,10 @@ add_custom_command(
 add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/tools/support" "$<TARGET_FILE_DIR:uevr>/support")
+# RIFE model files; RIFEInference looks for models/rife-v4.6 beside UEVRBackend.dll.
+add_custom_command(
+    TARGET uevr POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:uevr>/models")
 
 # Build the RenderDoc launcher + smoke tools and stage renderdoc.dll beside
 # UEVRBackend.dll. No-op if RenderDoc isn't available on this machine.

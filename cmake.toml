@@ -114,9 +114,15 @@ git = "https://github.com/tencent/ncnn"
 tag = "20241226"
 cmake-before="""
 set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
+# OpenMP would make UEVRBackend.dll import vcomp140.dll; inference runs on the GPU anyway.
+set(NCNN_OPENMP OFF CACHE BOOL "" FORCE)
+# Match the /MT runtime the rest of the build uses.
+set(NCNN_BUILD_WITH_STATIC_CRT ON CACHE BOOL "" FORCE)
+set(NCNN_INSTALL_SDK OFF CACHE BOOL "" FORCE)
 set(NCNN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 """
 
 [fetch-content.directxtk]
@@ -434,6 +440,20 @@ add_test(NAME galactic-racer-letterboxing-tests COMMAND galactic-racer-letterbox
 set_tests_properties(galactic-racer-letterboxing-tests PROPERTIES TIMEOUT 30)
 """
 
+# Loads the RIFE model and checks that it really interpolates. Needs no game or headset.
+# Run the exe by hand: rife-smoke-test <repo>/models/rife-v4.6 [width height] [--cpu]
+[target.rife-smoke-test]
+condition = "compatibility-policy-tests"
+type = "executable"
+sources = [
+    "tests/RifeSmokeTest.cpp",
+    "src/mods/vr/rife/RifeNet.cpp",
+    "src/mods/vr/rife/RifeWarp.cpp",
+]
+include-directories = ["src/"]
+compile-features = ["cxx_std_23"]
+link-libraries = ["ncnn"]
+
 [target.vr-plugin-nullifier]
 type = "shared"
 sources = ["vr-plugin-nullifier/**.cpp", "vr-plugin-nullifier/**.c"]
@@ -602,6 +622,10 @@ add_custom_command(
 add_custom_command(
     TARGET uevr POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/tools/support" "$<TARGET_FILE_DIR:uevr>/support")
+# RIFE model files; RIFEInference looks for models/rife-v4.6 beside UEVRBackend.dll.
+add_custom_command(
+    TARGET uevr POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/models" "$<TARGET_FILE_DIR:uevr>/models")
 
 # Build the RenderDoc launcher + smoke tools and stage renderdoc.dll beside
 # UEVRBackend.dll. No-op if RenderDoc isn't available on this machine.

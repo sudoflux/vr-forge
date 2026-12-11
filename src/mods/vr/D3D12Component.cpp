@@ -6343,6 +6343,9 @@ void D3D12Component::on_reset(VR* vr) {
     m_bl4_reticle_extract_batch.reset();
     m_bl4_reticle_remove_batch.reset();
     m_bl4_hud_panels_edge_batch.reset();
+    if (m_rife_generator != nullptr) {
+        m_rife_generator->release_d3d12_resources(); // keeps the loaded model
+    }
     m_bl4_hud_panels_staging.reset();
     m_bl4_hud_panels_clean.reset();
     m_bl4_hud_panels_queries.Reset();
@@ -6726,23 +6729,29 @@ bool D3D12Component::setup() {
             edge_pd);
     }
 
-    // Initialize RIFE frame generation for optical flow interpolation
-    // This enables smooth frame interpolation between rendered frames
-    if (!m_rife_initialized && vr != nullptr) {
+    // RIFE frame generation (experimental, off by default: VR_RIFEFrameGeneration).
+    // For now this only attaches the generator and loads the model in the background;
+    // nothing submits generated frames yet.
+    if (vr != nullptr && vr->is_rife_frame_generation_enabled()) {
         const auto hmd_width = vr->get_hmd_width();
         const auto hmd_height = vr->get_hmd_height();
-        
-        if (hmd_width > 0 && hmd_height > 0) {
-            m_rife_generator = std::make_unique<RIFEFrameGenerator>();
-            
-            if (m_rife_generator->initialize(device, command_queue, hmd_width, hmd_height)) {
-                m_rife_initialized = true;
-                SPDLOG_INFO("[RIFE] Initialized frame generation at {}x{}", hmd_width, hmd_height);
-            } else {
-                SPDLOG_WARN("[RIFE] Failed to initialize frame generation, continuing without it");
+        const auto command_queue = hook->get_command_queue();
+
+        if (!m_rife_init_failed && device != nullptr && command_queue != nullptr && hmd_width > 0 && hmd_height > 0) {
+            if (m_rife_generator == nullptr) {
+                m_rife_generator = std::make_unique<RIFEFrameGenerator>();
+            }
+
+            // Also the re-attach after a reset: on_reset() released the D3D12 side, the model stays loaded.
+            if (!m_rife_generator->initialize(device, command_queue, hmd_width, hmd_height)) {
+                SPDLOG_WARN("[RIFE] Frame generation is unavailable for this session, continuing without it");
                 m_rife_generator.reset();
+                m_rife_init_failed = true;
             }
         }
+    } else {
+        m_rife_generator.reset();
+        m_rife_init_failed = false;
     }
 
     spdlog::info("[VR] d3d12 textures have been setup");
